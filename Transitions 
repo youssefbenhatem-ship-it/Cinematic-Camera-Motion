@@ -1,0 +1,728 @@
+
+"""
+CINEMATIC CAMERA TRANSITION ENGINE X
+File: transitions.py
+Version: 0.1.0
+
+Hybrid camera transition system:
+- 2D / 2.5D / 3D-aware camera motion data
+- Variable duration and intensity
+- Cinematic easing and velocity envelopes
+- Position, rotation, FOV and focus animation
+- Motion blur and camera shake metadata
+
+Coordinate convention:
+X = horizontal
+Y = vertical
+Z = depth (positive = forward)
+Angles are in degrees.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from math import sin, cos, pi, exp
+from typing import Callable, Dict, Iterator, Optional
+import random
+
+
+# ============================================================
+# 1. CORE DATA STRUCTURES
+# ============================================================
+
+@dataclass(frozen=True)
+class CameraPose:
+    x: float = 0.0
+    y: float = 0.0
+    z: float = 0.0
+
+    yaw: float = 0.0
+    pitch: float = 0.0
+    roll: float = 0.0
+
+    fov: float = 50.0
+    focus_distance: float = 5.0
+
+
+@dataclass(frozen=True)
+class CameraFrame:
+    time: float
+    progress: float
+    pose: CameraPose
+
+    velocity: float
+    motion_blur: float
+    shake: float
+
+    transition: str
+
+
+@dataclass(frozen=True)
+class TransitionConfig:
+    duration: float = 1.0
+    intensity: float = 1.0
+    easing: str = "cinematic"
+    motion_blur: bool = True
+    shake: bool = False
+    seed: int = 7
+
+    def validate(self):
+        if self.duration <= 0:
+            raise ValueError("Duration must be greater than zero.")
+
+        if not 0.0 <= self.intensity <= 3.0:
+            raise ValueError("Intensity must be between 0 and 3.")
+
+
+# ============================================================
+# 2. MATH & EASING ENGINE
+# ============================================================
+
+def clamp(value, minimum=0.0, maximum=1.0):
+    return max(minimum, min(maximum, value))
+
+
+def lerp(a, b, t):
+    return a + (b - a) * t
+
+
+def smootherstep(t):
+    t = clamp(t)
+    return t * t * t * (t * (t * 6 - 15) + 10)
+
+
+def cubic_in(t):
+    return clamp(t) ** 3
+
+
+def cubic_out(t):
+    return 1.0 - (1.0 - clamp(t)) ** 3
+
+
+def quint_in_out(t):
+    t = clamp(t)
+
+    if t < 0.5:
+        return 16.0 * t ** 5
+
+    return 1.0 - ((-2.0 * t + 2.0) ** 5) / 2.0
+
+
+def exponential_out(t):
+    t = clamp(t)
+    return 1.0 if t == 1.0 else 1.0 - 2.0 ** (-10.0 * t)
+
+
+def back_out(t, overshoot=1.4):
+    t = clamp(t)
+    c1 = overshoot
+    c3 = c1 + 1.0
+
+    return 1.0 + c3 * (t - 1.0) ** 3 + c1 * (t - 1.0) ** 2
+
+
+def elastic_out(t):
+    t = clamp(t)
+
+    if t == 0.0 or t == 1.0:
+        return t
+
+    return (
+        2 ** (-10 * t)
+        * sin((t * 10 - 0.75) * (2 * pi / 3))
+        + 1
+    )
+
+
+EASINGS = {
+    "linear": lambda t: t,
+    "cinematic": quint_in_out,
+    "smooth": smootherstep,
+    "ease_in": cubic_in,
+    "ease_out": cubic_out,
+    "exponential": exponential_out,
+    "back": back_out,
+    "elastic": elastic_out,
+}
+
+
+def envelope(t):
+    """Smooth envelope: zero at both ends, maximum in the middle."""
+    t = clamp(t)
+    return sin(pi * t) ** 2
+
+
+def pulse(t, frequency=3.0):
+    """Oscillation that fades toward the transition boundaries."""
+    return envelope(t) * sin(2 * pi * frequency * t)
+
+
+# ============================================================
+# 3. POSE INTERPOLATION
+# ============================================================
+
+def interpolate_pose(
+    start: CameraPose,
+    end: CameraPose,
+    t: float
+) -> CameraPose:
+
+    return CameraPose(
+        x=lerp(start.x, end.x, t),
+        y=lerp(start.y, end.y, t),
+        z=lerp(start.z, end.z, t),
+
+        yaw=lerp(start.yaw, end.yaw, t),
+        pitch=lerp(start.pitch, end.pitch, t),
+        roll=lerp(start.roll, end.roll, t),
+
+        fov=lerp(start.fov, end.fov, t),
+        focus_distance=lerp(
+            start.focus_distance,
+            end.focus_distance,
+            t
+        )
+    )
+
+
+def offset_pose(
+    pose: CameraPose,
+    x=0.0,
+    y=0.0,
+    z=0.0,
+    yaw=0.0,
+    pitch=0.0,
+    roll=0.0,
+    fov=0.0,
+    focus=0.0
+) -> CameraPose:
+
+    return replace(
+        pose,
+        x=pose.x + x,
+        y=pose.y + y,
+        z=pose.z + z,
+        yaw=pose.yaw + yaw,
+        pitch=pose.pitch + pitch,
+        roll=pose.roll + roll,
+        fov=pose.fov + fov,
+        focus_distance=max(0.01, pose.focus_distance + focus)
+    )
+
+
+# ============================================================
+# 4. TRANSITION MOTION FUNCTIONS
+# ============================================================
+
+MotionFunction = Callable[[float, float], CameraPose]
+
+
+def push_through(t, k):
+    e = quint_in_out(t)
+    return CameraPose(z=2.5 * e * k, fov=12 * e * k)
+
+
+def pull_reveal(t, k):
+    e = quint_in_out(t)
+    return CameraPose(z=-3.0 * e * k, fov=-10 * e * k)
+
+
+def crash_zoom(t, k):
+    e = exponential_out(t)
+    return CameraPose(
+        z=3.8 * e * k,
+        fov=24 * e * k,
+        focus_distance=-2.0 * e * k
+    )
+
+
+def reverse_crash_zoom(t, k):
+    e = exponential_out(t)
+    return CameraPose(
+        z=-3.8 * e * k,
+        fov=-18 * e * k
+    )
+
+
+def vertical_dive(t, k):
+    e = quint_in_out(t)
+    return CameraPose(
+        y=-4.0 * e * k,
+        z=2.0 * e * k,
+        pitch=28 * e * k,
+        fov=8 * e * k
+    )
+
+
+def sky_launch(t, k):
+    e = quint_in_out(t)
+    return CameraPose(
+        y=4.0 * e * k,
+        z=1.5 * e * k,
+        pitch=-22 * e * k,
+        fov=8 * e * k
+    )
+
+
+def spiral_dive(t, k):
+    e = quint_in_out(t)
+    angle = 2 * pi * t * 1.5
+
+    return CameraPose(
+        x=sin(angle) * 1.5 * e * k,
+        y=-3.5 * e * k,
+        z=2.0 * e * k,
+        yaw=sin(angle) * 35 * e * k,
+        roll=360 * t * k,
+        pitch=25 * e * k,
+        fov=12 * e * k
+    )
+
+
+def barrel_roll(t, k):
+    e = quint_in_out(t)
+
+    return CameraPose(
+        roll=360 * e * k,
+        yaw=12 * sin(pi * t) * k,
+        fov=8 * envelope(t) * k
+    )
+
+
+def fpv_bank_turn(t, k):
+    e = quint_in_out(t)
+
+    return CameraPose(
+        x=2.2 * e * k,
+        y=0.7 * sin(pi * t) * k,
+        yaw=65 * e * k,
+        roll=-32 * sin(pi * t) * k,
+        fov=10 * envelope(t) * k
+    )
+
+
+def orbit_whip(t, k):
+    e = quint_in_out(t)
+    angle = 2 * pi * t
+
+    return CameraPose(
+        x=2.0 * sin(angle) * e * k,
+        z=2.0 * (1 - cos(angle)) * 0.5 * k,
+        yaw=180 * e * k,
+        roll=18 * sin(2 * pi * t) * k,
+        fov=14 * envelope(t) * k
+    )
+
+
+def whip_pan_left(t, k):
+    e = quint_in_out(t)
+
+    return CameraPose(
+        yaw=-95 * e * k,
+        roll=-12 * envelope(t) * k,
+        x=-1.0 * e * k,
+        fov=12 * envelope(t) * k
+    )
+
+
+def whip_pan_right(t, k):
+    e = quint_in_out(t)
+
+    return CameraPose(
+        yaw=95 * e * k,
+        roll=12 * envelope(t) * k,
+        x=1.0 * e * k,
+        fov=12 * envelope(t) * k
+    )
+
+
+def roll_dive(t, k):
+    e = quint_in_out(t)
+
+    return CameraPose(
+        y=-3.0 * e * k,
+        z=2.0 * e * k,
+        roll=180 * e * k,
+        pitch=24 * e * k,
+        fov=15 * e * k
+    )
+
+
+def corkscrew(t, k):
+    e = quint_in_out(t)
+    angle = 4 * pi * t
+
+    return CameraPose(
+        x=cos(angle) * 1.2 * e * k,
+        y=sin(angle) * 1.2 * e * k,
+        z=2.5 * e * k,
+        roll=720 * e * k,
+        yaw=45 * e * k,
+        fov=15 * e * k
+    )
+
+
+def dolly_zoom(t, k):
+    e = quint_in_out(t)
+
+    return CameraPose(
+        z=3.0 * e * k,
+        fov=-24 * e * k,
+        focus_distance=-1.5 * e * k
+    )
+
+
+def parallax_sweep(t, k):
+    e = quint_in_out(t)
+
+    return CameraPose(
+        x=3.0 * e * k,
+        y=0.5 * sin(pi * t) * k,
+        yaw=28 * e * k,
+        fov=5 * e * k
+    )
+
+
+def orbit_reveal(t, k):
+    e = quint_in_out(t)
+    angle = pi * t
+
+    return CameraPose(
+        x=2.5 * sin(angle) * k,
+        z=2.5 * (1 - cos(angle)) * k,
+        yaw=90 * e * k,
+        fov=8 * envelope(t) * k
+    )
+
+
+def dive_through(t, k):
+    e = quint_in_out(t)
+
+    return CameraPose(
+        x=0.5 * sin(2 * pi * t) * k,
+        y=-1.8 * e * k,
+        z=5.0 * e * k,
+        pitch=18 * e * k,
+        fov=20 * e * k
+    )
+
+
+def snap_push(t, k):
+    e = exponential_out(t)
+
+    return CameraPose(
+        z=2.8 * e * k,
+        yaw=8 * envelope(t) * k,
+        fov=18 * e * k
+    )
+
+
+def reverse_pull_orbit(t, k):
+    e = quint_in_out(t)
+    angle = pi * t
+
+    return CameraPose(
+        x=-2.0 * sin(angle) * k,
+        z=-3.0 * e * k,
+        yaw=-90 * e * k,
+        roll=-12 * envelope(t) * k,
+        fov=-10 * e * k
+    )
+
+
+def pendulum_swing(t, k):
+    e = quint_in_out(t)
+
+    return CameraPose(
+        x=2.0 * sin(pi * t) * k,
+        yaw=45 * sin(pi * t) * k,
+        roll=25 * sin(pi * t) * k,
+        fov=7 * envelope(t) * k
+    )
+
+
+def low_swoop(t, k):
+    e = quint_in_out(t)
+
+    return CameraPose(
+        y=-2.5 * sin(pi * t) * k,
+        z=3.0 * e * k,
+        pitch=30 * sin(pi * t) * k,
+        fov=10 * envelope(t) * k
+    )
+
+
+def high_crane_reveal(t, k):
+    e = quint_in_out(t)
+
+    return CameraPose(
+        y=3.0 * e * k,
+        z=-1.5 * e * k,
+        pitch=-25 * e * k,
+        fov=-5 * e * k
+    )
+
+
+# ============================================================
+# 5. TRANSITION REGISTRY
+# ============================================================
+
+TRANSITIONS: Dict[str, MotionFunction] = {
+    "push_through": push_through,
+    "pull_reveal": pull_reveal,
+    "crash_zoom": crash_zoom,
+    "reverse_crash_zoom": reverse_crash_zoom,
+
+    "vertical_dive": vertical_dive,
+    "sky_launch": sky_launch,
+    "spiral_dive": spiral_dive,
+    "roll_dive": roll_dive,
+    "dive_through": dive_through,
+
+    "barrel_roll": barrel_roll,
+    "fpv_bank_turn": fpv_bank_turn,
+    "orbit_whip": orbit_whip,
+    "orbit_reveal": orbit_reveal,
+    "reverse_pull_orbit": reverse_pull_orbit,
+
+    "whip_pan_left": whip_pan_left,
+    "whip_pan_right": whip_pan_right,
+    "corkscrew": corkscrew,
+    "dolly_zoom": dolly_zoom,
+    "parallax_sweep": parallax_sweep,
+    "snap_push": snap_push,
+    "pendulum_swing": pendulum_swing,
+    "low_swoop": low_swoop,
+    "high_crane_reveal": high_crane_reveal,
+}
+
+
+# ============================================================
+# 6. CINEMATIC TRANSITION ENGINE
+# ============================================================
+
+class CinematicTransitionEngine:
+
+    def __init__(self):
+        self.transitions = TRANSITIONS
+
+    def available_transitions(self):
+        return sorted(self.transitions.keys())
+
+    def sample(
+        self,
+        name: str,
+        progress: float,
+        start: Optional[CameraPose] = None,
+        end: Optional[CameraPose] = None,
+        config: Optional[TransitionConfig] = None
+    ) -> CameraFrame:
+
+        if name not in self.transitions:
+            raise ValueError(
+                f"Unknown transition: {name}. "
+                f"Available: {self.available_transitions()}"
+            )
+
+        start = start or CameraPose()
+        end = end or CameraPose()
+        config = config or TransitionConfig()
+
+        config.validate()
+
+        raw_t = clamp(progress)
+        easing_fn = EASINGS.get(config.easing)
+
+        if easing_fn is None:
+            raise ValueError(f"Unknown easing: {config.easing}")
+
+        t = easing_fn(raw_t)
+        base = interpolate_pose(start, end, t)
+
+        motion = self.transitions[name](t, config.intensity)
+
+        pose = offset_pose(
+            base,
+            x=motion.x,
+            y=motion.y,
+            z=motion.z,
+            yaw=motion.yaw,
+            pitch=motion.pitch,
+            roll=motion.roll,
+            fov=motion.fov,
+            focus=motion.focus_distance
+            - 5.0
+        )
+
+        # Estimate movement intensity for blur.
+        velocity = abs(
+            self.transitions[name](min(1.0, raw_t + 0.001),
+                                   config.intensity).z
+            - self.transitions[name](max(0.0, raw_t - 0.001),
+                                     config.intensity).z
+        ) * 500.0
+
+        blur = (
+            clamp(velocity / 35.0, 0.0, 1.0)
+            if config.motion_blur else 0.0
+        )
+
+        shake = 0.0
+
+        if config.shake:
+            shake = envelope(raw_t) * 0.15 * config.intensity
+
+        return CameraFrame(
+            time=raw_t * config.duration,
+            progress=raw_t,
+            pose=pose,
+            velocity=velocity,
+            motion_blur=blur,
+            shake=shake,
+            transition=name
+        )
+
+    def render_samples(
+        self,
+        name: str,
+        fps: int = 60,
+        start: Optional[CameraPose] = None,
+        end: Optional[CameraPose] = None,
+        config: Optional[TransitionConfig] = None
+    ) -> Iterator[CameraFrame]:
+
+        config = config or TransitionConfig()
+
+        if fps <= 0:
+            raise ValueError("FPS must be greater than zero.")
+
+        frame_count = max(2, round(config.duration * fps))
+
+        for index in range(frame_count + 1):
+            progress = index / frame_count
+
+            yield self.sample(
+                name=name,
+                progress=progress,
+                start=start,
+                end=end,
+                config=config
+            )
+
+
+# ============================================================
+# 7. QUICK PRESETS
+# ============================================================
+
+PRESETS = {
+    "cinematic_dive": {
+        "name": "vertical_dive",
+        "duration": 1.4,
+        "intensity": 1.2,
+        "easing": "cinematic",
+        "shake": False
+    },
+
+    "aggressive_fpv": {
+        "name": "fpv_bank_turn",
+        "duration": 0.8,
+        "intensity": 1.5,
+        "easing": "exponential",
+        "shake": True
+    },
+
+    "epic_orbit": {
+        "name": "orbit_reveal",
+        "duration": 2.0,
+        "intensity": 1.0,
+        "easing": "cinematic",
+        "shake": False
+    },
+
+    "speed_ramp_crash": {
+        "name": "crash_zoom",
+        "duration": 0.65,
+        "intensity": 1.4,
+        "easing": "exponential",
+        "shake": True
+    },
+
+    "infinite_corkscrew": {
+        "name": "corkscrew",
+        "duration": 1.5,
+        "intensity": 0.8,
+        "easing": "cinematic",
+        "shake": False
+    }
+}
+
+
+def create_preset(name: str) -> tuple[str, TransitionConfig]:
+    if name not in PRESETS:
+        raise ValueError(f"Unknown preset: {name}")
+
+    data = PRESETS[name].copy()
+    transition_name = data.pop("name")
+
+    return transition_name, TransitionConfig(**data)
+
+
+# ============================================================
+# 8. EXAMPLE
+# ============================================================
+
+if __name__ == "__main__":
+
+    engine = CinematicTransitionEngine()
+
+    transition_name, config = create_preset("cinematic_dive")
+
+    print("CINEMATIC CAMERA TRANSITION ENGINE X")
+    print("Transition:", transition_name)
+    print("Duration:", config.duration)
+    print("Intensity:", config.intensity)
+
+    for frame in engine.render_samples(
+        name=transition_name,
+        fps=60,
+        start=CameraPose(),
+        end=CameraPose(x=1.0, z=1.0, yaw=10.0),
+        config=config
+    ):
+from transitions import (
+    CinematicTransitionEngine,
+    TransitionConfig,
+    CameraPose
+)
+
+engine = CinematicTransitionEngine()
+
+config = TransitionConfig(
+    duration=1.2,
+    intensity=1.5,
+    easing="cinematic",
+    motion_blur=True,
+    shake=False
+)
+
+frames = engine.render_samples(
+    name="spiral_dive",
+    fps=60,
+    start=CameraPose(),
+    end=CameraPose(x=2, z=1),
+    config=config
+)
+
+for frame in frames:
+    print(frame.pose)
+        print(
+            f"t={frame.time:.3f}s | "
+            f"position=({frame.pose.x:.2f}, "
+            f"{frame.pose.y:.2f}, "
+            f"{frame.pose.z:.2f}) | "
+            f"rotation=({frame.pose.yaw:.1f}, "
+            f"{frame.pose.pitch:.1f}, "
+            f"{frame.pose.roll:.1f}) | "
+            f"FOV={frame.pose.fov:.1f} | "
+            f"Blur={frame.motion_blur:.2f}"
+        )
